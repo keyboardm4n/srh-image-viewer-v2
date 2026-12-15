@@ -14,6 +14,45 @@ class BaseParamsWidget(QWidget):
         raise NotImplementedError
 
 
+class NoParamsWidget(BaseParamsWidget):
+    def get_params(self) -> dict:
+        return {}
+
+
+class GammaParamsWidget(BaseParamsWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+
+        layout.addWidget(QLabel("Gamma Value:"))
+        self.gamma_spinbox = QDoubleSpinBox()
+        self.gamma_spinbox.setRange(0.1, 5.0)
+        self.gamma_spinbox.setSingleStep(0.1)
+        self.gamma_spinbox.setValue(1.0)
+        layout.addWidget(self.gamma_spinbox)
+        layout.addStretch()
+
+    def get_params(self) -> dict:
+        return {"gamma": self.gamma_spinbox.value()}
+
+
+class ThresholdParamsWidget(BaseParamsWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+
+        layout.addWidget(QLabel("Threshold Value (0-255):"))
+        self.threshold_spinbox = QDoubleSpinBox()
+        self.threshold_spinbox.setRange(0, 255)
+        self.threshold_spinbox.setDecimals(0)
+        self.threshold_spinbox.setValue(128)
+        layout.addWidget(self.threshold_spinbox)
+        layout.addStretch()
+
+    def get_params(self) -> dict:
+        return {"threshold": self.threshold_spinbox.value()}
+
+
 class ContrastStretchingParamsWidget(BaseParamsWidget):
     """A widget for Contrast Stretching parameters."""
     def __init__(self, parent=None):
@@ -72,6 +111,10 @@ class DanielControlsWidget(QWidget):
         # Define operations and their corresponding parameter widgets
         operations = {
             "Contrast Stretching": ContrastStretchingParamsWidget,
+            "Image Negative": NoParamsWidget,
+            "Gamma Correction": GammaParamsWidget,
+            "Histogram Equalization": NoParamsWidget,
+            "Binary Thresholding": ThresholdParamsWidget,
         }
 
         for name, widget_class in operations.items():
@@ -127,7 +170,7 @@ class DanielImageModule(IImageModule):
             if image_data.ndim == 3 and image_data.shape[2] in [3, 4]:  # RGB or RGBA
                 pass
             elif image_data.ndim == 2:  # Grayscale
-                image_data = image_data[np.newaxis, :]
+                pass
             else:
                 print(f"Warning: Unexpected image dimensions {image_data.shape}")
 
@@ -140,6 +183,16 @@ class DanielImageModule(IImageModule):
     def process_image(self, image_data: np.ndarray, metadata: dict, params: dict) -> np.ndarray:
         processed_data = image_data.copy()
         operation = params.get('operation')
+        alpha = None
+        if processed_data.ndim == 3 and processed_data.shape[-1] == 4:
+            alpha = processed_data[..., 3].copy()
+            processed_data = processed_data[..., :3].copy()
+
+
+        if np.issubdtype(image_data.dtype, np.unsignedinteger):
+            max_intensity = float(np.iinfo(image_data.dtype).max)
+        else:
+            max_intensity = 255.0
 
         if operation == "Contrast Stretching":
             # Ensure we are working with a floating point image for calculations
@@ -148,6 +201,11 @@ class DanielImageModule(IImageModule):
             # Get parameters from the UI
             new_min = params.get('new_min', 0.0)
             new_max = params.get('new_max', 255.0)
+            new_min = new_min * max_intensity / 255.0
+            new_max = new_max * max_intensity / 255.0
+
+            if new_min > new_max:
+                new_min, new_max = new_max, new_min
 
             # Get current image intensity range
             current_min = np.min(img_float)
@@ -155,7 +213,7 @@ class DanielImageModule(IImageModule):
 
             # Avoid division by zero if the image is flat
             if current_max == current_min:
-                return processed_data  # Return original image
+                return image_data.copy()  # Return original image
 
             # Apply the linear stretching formula
             processed_data = (img_float - current_min) * \
@@ -163,6 +221,33 @@ class DanielImageModule(IImageModule):
 
             # Clip values to be safe, though the formula should handle it
             processed_data = np.clip(processed_data, new_min, new_max)
+
+        elif operation == "Image Negative":
+            processed_data = max_intensity - processed_data
+
+        elif operation == "Gamma Correction":
+            gamma = params.get("gamma", 1.0)
+            img_float = processed_data.astype(float) / max_intensity
+            processed_data = max_intensity * np.power(img_float, gamma)
+            processed_data = np.clip(processed_data, 0, max_intensity)      
+               
+
+        elif operation == "Histogram Equalization":
+            from skimage import exposure
+            processed_data = exposure.equalize_hist(processed_data)
+            processed_data = processed_data * max_intensity
+        elif operation == "Binary Thresholding":
+            threshold = params.get("threshold", 128) * max_intensity / 255.0
+
+            if processed_data.ndim == 3 and processed_data.shape[-1] in (3, 4):
+                gray = np.mean(processed_data[..., :3], axis=-1)
+                binary = np.where(gray >= threshold, max_intensity, 0)
+                processed_data = np.repeat(binary[..., np.newaxis], 3, axis=-1)
+            else:
+                processed_data = np.where(processed_data >= threshold, max_intensity, 0)
+
+        if alpha is not None:
+            processed_data = np.dstack((processed_data, alpha))
 
         # Ensure output data type is consistent
         processed_data = processed_data.astype(image_data.dtype)
