@@ -1,4 +1,4 @@
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QSlider, QPushButton, QComboBox, QStackedWidget, QDoubleSpinBox, QGridLayout
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QSlider, QPushButton, QComboBox, QStackedWidget, QDoubleSpinBox, QGridLayout, QSpinBox
 from PySide6.QtCore import Qt, Signal
 import numpy as np
 import imageio  # Used ONLY for loading images (allowed). All processing below is pure NumPy.
@@ -122,11 +122,168 @@ SOBEL_X = np.array([[-1, 0, 1],
 SOBEL_Y = SOBEL_X.T
 
 
+def unsharp_mask(channel: np.ndarray, sigma: float, amount: float) -> np.ndarray:
+    """Sharpening by unsharp masking / high-boost filtering.
+
+    1. blurred = Gaussian blur of the image          (low frequencies)
+    2. mask    = image - blurred                      (high frequencies: edges, detail)
+    3. result  = image + amount * mask
+    amount = 1 is classic unsharp masking, amount > 1 is high-boost filtering.
+    """
+    blurred = gaussian_blur(channel, sigma)
+    mask = channel - blurred
+    return channel + amount * mask
+
+
 def sobel_magnitude(gray: np.ndarray) -> np.ndarray:
     """Gradient magnitude M = sqrt(Gx^2 + Gy^2) using the Sobel operators."""
     gx = convolve2d(gray, SOBEL_X)
     gy = convolve2d(gray, SOBEL_Y)
     return np.sqrt(gx ** 2 + gy ** 2)
+
+
+# -----------------------------------------------------------------------------
+# Point operations and sharpening
+# -----------------------------------------------------------------------------
+
+def negative(channel: np.ndarray, hi: float) -> np.ndarray:
+    """Image negative: s = (L-1) - r. Bright becomes dark and vice versa."""
+    return hi - channel
+
+
+def contrast_stretch(channel: np.ndarray, hi: float, low_pct: float, high_pct: float) -> np.ndarray:
+    """Percentile-based linear contrast stretching.
+
+    r_low / r_high are the low_pct / high_pct percentiles of the image
+    (0% / 100% = the plain min / max). Using e.g. 1% / 99% ignores a few
+    extreme pixels so they cannot block the stretch.
+        s = (r - r_low) * (L-1) / (r_high - r_low), clipped to [0, L-1]
+    """
+    r_low, r_high = np.percentile(channel, [low_pct, high_pct])
+    if r_high <= r_low:
+        return channel.copy()  # flat image: nothing to stretch
+    return np.clip((channel - r_low) * hi / (r_high - r_low), 0, hi)
+
+
+# -----------------------------------------------------------------------------
+# Colour handling: enhance brightness only, keep colours (YCbCr, ITU-R BT.601)
+# -----------------------------------------------------------------------------
+
+def _rgb_to_ycbcr(rgb: np.ndarray, mid: float):
+    """Split RGB into luma Y (brightness) and chroma Cb, Cr (colour)."""
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    y = 0.299 * r + 0.587 * g + 0.114 * b
+    cb = mid - 0.168736 * r - 0.331264 * g + 0.5 * b
+    cr = mid + 0.5 * r - 0.418688 * g - 0.081312 * b
+    return y, cb, cr
+
+
+def _ycbcr_to_rgb(y, cb, cr, mid: float) -> np.ndarray:
+    r = y + 1.402 * (cr - mid)
+    g = y - 0.344136 * (cb - mid) - 0.714136 * (cr - mid)
+    b = y + 1.772 * (cb - mid)
+    return np.stack([r, g, b], axis=-1)
+
+
+def _apply_to_luminance(image: np.ndarray, func, hi: float) -> np.ndarray:
+    """Apply an intensity transform to brightness only.
+
+    Grayscale: applied directly.
+    Colour: RGB -> YCbCr, transform Y, YCbCr -> RGB. Equalising R, G and B
+    separately would change their ratios and shift the colours.
+    """
+    img = image.astype(np.float64)
+    if img.ndim == 3 and img.shape[2] in (3, 4):
+        mid = (hi + 1) / 2 if hi >= 255 else hi / 2
+        y, cb, cr = _rgb_to_ycbcr(img[..., :3], mid)
+        y_new = func(np.clip(y, 0, hi))
+        out = img.copy()
+        out[..., :3] = _ycbcr_to_rgb(y_new, cb, cr, mid)
+        return out
+    return _apply_per_channel(image, func)
+
+
+# -----------------------------------------------------------------------------
+# Histogram equalisation (global) and CLAHE
+# -----------------------------------------------------------------------------
+
+N_BINS = 256  # number of grey levels used for histograms / lookup tables
+
+
+def _quantize(channel: np.ndarray, hi: float) -> np.ndarray:
+    """Map intensities in [0, hi] to integer bin indices 0..N_BINS-1."""
+    idx = np.floor(channel / hi * (N_BINS - 1) + 0.5)
+    return np.clip(idx, 0, N_BINS - 1).astype(np.int64)
+
+
+def histogram_equalization(channel: np.ndarray, hi: float) -> np.ndarray:
+    """Global histogram equalisation.
+
+    s_k = (L-1) * sum_{j<=k} p(r_j)   -> a lookup table built from the CDF.
+    One histogram, one LUT, applied to every pixel.
+    """
+    idx = _quantize(channel, hi)
+    hist = np.bincount(idx.ravel(), minlength=N_BINS).astype(np.float64)
+    cdf = np.cumsum(hist) / idx.size
+    lut = cdf * hi                     # LUT: grey level -> new intensity
+    return lut[idx]
+
+
+def _clipped_lut(tile_idx: np.ndarray, clip_limit: float, hi: float) -> np.ndarray:
+    """Build the equalisation LUT for one tile, with contrast limiting.
+
+    1. Histogram of the tile.
+    2. Clip every bin at `clip` and collect the excess counts.
+    3. Spread the excess evenly over all bins (keeps the total count).
+    4. CDF of the clipped histogram -> LUT.
+    Clipping caps the slope of the CDF, i.e. how strongly contrast can be
+    stretched, which stops noise in flat regions from being amplified.
+    """
+    n = tile_idx.size
+    hist = np.bincount(tile_idx.ravel(), minlength=N_BINS).astype(np.float64)
+    clip = max(1.0, clip_limit * n / N_BINS)   # clip_limit is relative to a flat histogram
+    excess = np.maximum(hist - clip, 0).sum()
+    hist = np.minimum(hist, clip) + excess / N_BINS
+    cdf = np.cumsum(hist) / n
+    return cdf * hi
+
+
+def clahe(channel: np.ndarray, hi: float, clip_limit: float = 2.0, grid: int = 8) -> np.ndarray:
+    """Contrast Limited Adaptive Histogram Equalisation (from scratch).
+
+    1. Split the image into grid x grid tiles.
+    2. Build a contrast-limited LUT for every tile.
+    3. For each pixel, look up its value in the LUTs of the 4 nearest tile
+       centres and blend them with bilinear interpolation (no visible tile seams).
+    """
+    H, W = channel.shape
+    gy, gx = max(1, min(grid, H)), max(1, min(grid, W))
+    idx = _quantize(channel, hi)
+
+    # Tile boundaries and centres
+    ry = np.linspace(0, H, gy + 1).round().astype(int)
+    rx = np.linspace(0, W, gx + 1).round().astype(int)
+    cy = (ry[:-1] + ry[1:] - 1) / 2.0
+    cx = (rx[:-1] + rx[1:] - 1) / 2.0
+
+    # Step 1 + 2: one LUT per tile -> array of shape (gy, gx, N_BINS)
+    luts = np.empty((gy, gx, N_BINS), dtype=np.float64)
+    for i in range(gy):
+        for j in range(gx):
+            luts[i, j] = _clipped_lut(idx[ry[i]:ry[i + 1], rx[j]:rx[j + 1]], clip_limit, hi)
+
+    # Step 3: fractional tile coordinate of every row / column
+    # (np.interp clamps at the borders, so edge pixels use the nearest tiles)
+    fy = np.interp(np.arange(H), cy, np.arange(gy))
+    fx = np.interp(np.arange(W), cx, np.arange(gx))
+    y0 = np.floor(fy).astype(int); y1 = np.minimum(y0 + 1, gy - 1); wy = (fy - y0)[:, None]
+    x0 = np.floor(fx).astype(int); x1 = np.minimum(x0 + 1, gx - 1); wx = (fx - x0)[None, :]
+
+    Y0, Y1 = y0[:, None], y1[:, None]
+    X0, X1 = x0[None, :], x1[None, :]
+    top = (1 - wx) * luts[Y0, X0, idx] + wx * luts[Y0, X1, idx]
+    bottom = (1 - wx) * luts[Y1, X0, idx] + wx * luts[Y1, X1, idx]
+    return (1 - wy) * top + wy * bottom
 
 
 # =============================================================================
@@ -191,6 +348,93 @@ class PowerLawParamsWidget(BaseParamsWidget):
         return {'gamma': self.gamma_spinbox.value()}
 
 
+class ClaheParamsWidget(BaseParamsWidget):
+    """A widget for CLAHE parameters: clip limit and tile grid size."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        layout.addWidget(QLabel("Clip limit (higher = more contrast, more noise):"))
+        self.clip_spinbox = QDoubleSpinBox()
+        self.clip_spinbox.setMinimum(1.0)
+        self.clip_spinbox.setMaximum(10.0)
+        self.clip_spinbox.setValue(2.0)
+        self.clip_spinbox.setSingleStep(0.5)
+        layout.addWidget(self.clip_spinbox)
+
+        layout.addWidget(QLabel("Tile grid size (N x N tiles):"))
+        self.grid_spinbox = QSpinBox()
+        self.grid_spinbox.setMinimum(2)
+        self.grid_spinbox.setMaximum(32)
+        self.grid_spinbox.setValue(8)
+        layout.addWidget(self.grid_spinbox)
+
+        layout.addStretch()
+
+    def get_params(self) -> dict:
+        return {'clip_limit': self.clip_spinbox.value(),
+                'grid': self.grid_spinbox.value()}
+
+
+class SharpenParamsWidget(BaseParamsWidget):
+    """A widget for unsharp masking: blur radius (sigma) and strength (amount)."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        layout.addWidget(QLabel("Detail size - blur sigma (larger = coarser details):"))
+        self.sigma_spinbox = QDoubleSpinBox()
+        self.sigma_spinbox.setMinimum(0.5)
+        self.sigma_spinbox.setMaximum(10.0)
+        self.sigma_spinbox.setValue(1.5)
+        self.sigma_spinbox.setSingleStep(0.5)
+        layout.addWidget(self.sigma_spinbox)
+
+        layout.addWidget(QLabel("Strength - amount (1 = unsharp mask, >1 = high-boost):"))
+        self.amount_spinbox = QDoubleSpinBox()
+        self.amount_spinbox.setMinimum(0.0)
+        self.amount_spinbox.setMaximum(5.0)
+        self.amount_spinbox.setValue(1.0)
+        self.amount_spinbox.setSingleStep(0.25)
+        layout.addWidget(self.amount_spinbox)
+
+        layout.addStretch()
+
+    def get_params(self) -> dict:
+        return {'sigma': self.sigma_spinbox.value(),
+                'amount': self.amount_spinbox.value()}
+
+
+class ContrastStretchParamsWidget(BaseParamsWidget):
+    """A widget for percentile-based contrast stretching."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        layout.addWidget(QLabel("Lower percentile (%) mapped to black:"))
+        self.low_spinbox = QDoubleSpinBox()
+        self.low_spinbox.setRange(0.0, 49.0)
+        self.low_spinbox.setValue(1.0)
+        self.low_spinbox.setSingleStep(0.5)
+        layout.addWidget(self.low_spinbox)
+
+        layout.addWidget(QLabel("Upper percentile (%) mapped to white:"))
+        self.high_spinbox = QDoubleSpinBox()
+        self.high_spinbox.setRange(51.0, 100.0)
+        self.high_spinbox.setValue(99.0)
+        self.high_spinbox.setSingleStep(0.5)
+        layout.addWidget(self.high_spinbox)
+
+        layout.addStretch()
+
+    def get_params(self) -> dict:
+        return {'low_pct': self.low_spinbox.value(),
+                'high_pct': self.high_spinbox.value()}
+
+
 class ConvolutionParamsWidget(BaseParamsWidget):
     """A widget for defining a 3x3 convolution kernel."""
     def __init__(self, parent=None):
@@ -249,6 +493,11 @@ class AnirudhControlsWidget(QWidget):
 
         # Define operations and their corresponding parameter widgets
         operations = {
+            "CLAHE (Adaptive Contrast)": ClaheParamsWidget,
+            "Histogram Equalization": NoParamsWidget,
+            "Sharpening (Unsharp Mask)": SharpenParamsWidget,
+            "Contrast Stretching": ContrastStretchParamsWidget,
+            "Negative": NoParamsWidget,
             "Gaussian Blur": GaussianParamsWidget,
             "Sobel Edge Detect": NoParamsWidget,
             "Power Law (Gamma)": PowerLawParamsWidget,
@@ -327,7 +576,38 @@ class AnirudhImageModule(IImageModule):
         operation = params.get('operation')
         dtype = image_data.dtype
 
-        if operation == "Gaussian Blur":
+        if operation == "CLAHE (Adaptive Contrast)":
+            clip_limit = params.get('clip_limit', 2.0)
+            grid = params.get('grid', 8)
+            hi = _value_range(dtype)[1] or float(np.max(image_data)) or 1.0
+            result = _apply_to_luminance(
+                image_data, lambda ch: clahe(ch, hi, clip_limit, grid), hi)
+
+        elif operation == "Histogram Equalization":
+            hi = _value_range(dtype)[1] or float(np.max(image_data)) or 1.0
+            result = _apply_to_luminance(
+                image_data, lambda ch: histogram_equalization(ch, hi), hi)
+
+        elif operation == "Sharpening (Unsharp Mask)":
+            sigma = params.get('sigma', 1.5)
+            amount = params.get('amount', 1.0)
+            hi = _value_range(dtype)[1] or float(np.max(image_data)) or 1.0
+            # Sharpen brightness only, so edges do not get coloured fringes
+            result = _apply_to_luminance(
+                image_data, lambda ch: unsharp_mask(ch, sigma, amount), hi)
+
+        elif operation == "Contrast Stretching":
+            low_pct = params.get('low_pct', 1.0)
+            high_pct = params.get('high_pct', 99.0)
+            hi = _value_range(dtype)[1] or float(np.max(image_data)) or 1.0
+            result = _apply_to_luminance(
+                image_data, lambda ch: contrast_stretch(ch, hi, low_pct, high_pct), hi)
+
+        elif operation == "Negative":
+            hi = _value_range(dtype)[1] or float(np.max(image_data)) or 1.0
+            result = _apply_per_channel(image_data, lambda ch: negative(ch, hi))
+
+        elif operation == "Gaussian Blur":
             sigma = params.get('sigma', 1.0)
             result = _apply_per_channel(image_data, lambda ch: gaussian_blur(ch, sigma))
 
