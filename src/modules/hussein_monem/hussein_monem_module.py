@@ -99,7 +99,7 @@ class ParamsWidget(QWidget):
         return {"value": self.spinbox.value() if self.spinbox else 0}
 
 
-class JoshuaMonemControlsWidget(QWidget):
+class HusseinMonemControlsWidget(QWidget):
     process_requested = Signal(dict)
 
     def __init__(self, module_manager, parent=None):
@@ -130,20 +130,20 @@ class JoshuaMonemControlsWidget(QWidget):
 
 # ---------- The module itself ----------
 
-class JoshuaMonemImageModule(IImageModule):
+class HusseinMonemImageModule(IImageModule):
     def __init__(self):
         super().__init__()
         self._controls_widget = None
 
     def get_name(self) -> str:
-        return "Joshua Monem Module"
+        return "Hussein Monem Module"
 
     def get_supported_formats(self) -> list[str]:
         return ["png", "jpg", "jpeg", "bmp", "gif", "tiff"]
 
     def create_control_widget(self, parent=None, module_manager=None) -> QWidget:
         if self._controls_widget is None:
-            self._controls_widget = JoshuaMonemControlsWidget(module_manager, parent)
+            self._controls_widget = HusseinMonemControlsWidget(module_manager, parent)
             self._controls_widget.process_requested.connect(self._handle_processing_request)
         return self._controls_widget
 
