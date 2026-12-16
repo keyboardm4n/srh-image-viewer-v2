@@ -1,7 +1,9 @@
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QSlider, QPushButton, QComboBox, QStackedWidget, QDoubleSpinBox, QGridLayout, QSpinBox
-from PySide6.QtCore import Qt, Signal
+import os
+
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QPushButton, QComboBox, QStackedWidget, QDoubleSpinBox, QGridLayout, QSpinBox
+from PySide6.QtCore import Signal
 import numpy as np
-import imageio  # Used ONLY for loading images (allowed). All processing below is pure NumPy.
+import imageio.v2 as imageio  # Used ONLY for loading images (allowed). All processing below is pure NumPy.
 
 from modules.i_image_module import IImageModule
 from image_data_store import ImageDataStore
@@ -140,6 +142,53 @@ def sobel_magnitude(gray: np.ndarray) -> np.ndarray:
     gx = convolve2d(gray, SOBEL_X)
     gy = convolve2d(gray, SOBEL_Y)
     return np.sqrt(gx ** 2 + gy ** 2)
+
+
+def bilateral_filter(channels: np.ndarray, guide: np.ndarray,
+                     sigma_s: float, sigma_r: float) -> np.ndarray:
+    """Edge-preserving smoothing with a bilateral filter (Tomasi & Manduchi, 1998).
+
+    g(p) = sum_q w(p, q) * f(q) / sum_q w(p, q)
+    w(p, q) = exp(-|p - q|^2 / (2 sigma_s^2))            spatial weight: near pixels count more
+            * exp(-(I(p) - I(q))^2 / (2 sigma_r^2))      range weight: similar pixels count more
+
+    A Gaussian blur only has the spatial weight, so it averages across edges.
+    The range weight drops pixels on the other side of an edge (very different
+    brightness), so flat areas are smoothed while edges stay sharp.
+
+    channels: (H, W, C) float array of the channels to filter.
+    guide:    (H, W) brightness used for the range weight (luma for colour
+              images), so all colour channels share one set of weights.
+    Vectorised: one shifted-slice pass per window offset, no per-pixel loops.
+    """
+    radius = max(1, int(np.ceil(2 * sigma_s)))
+    H, W = guide.shape
+    C = channels.shape[2]
+    pad = ((radius, radius), (radius, radius))
+    guide = guide.astype(np.float32)
+    g_pad = np.pad(guide, pad, mode="reflect")
+    c_pad = np.pad(channels.astype(np.float32), pad + ((0, 0),), mode="reflect")
+
+    num = np.zeros((H, W, C), dtype=np.float32)
+    den = np.zeros((H, W), dtype=np.float32)
+    w = np.empty((H, W), dtype=np.float32)
+    inv_2sr2 = np.float32(-1.0 / (2 * sigma_r ** 2))
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            if dy * dy + dx * dx > radius * radius:   # circular window
+                continue
+            w_s = np.float32(np.exp(-(dy * dy + dx * dx) / (2 * sigma_s ** 2)))
+            ys, xs = radius + dy, radius + dx
+            # range weight, computed in place to avoid temporary arrays
+            np.subtract(g_pad[ys:ys + H, xs:xs + W], guide, out=w)
+            np.square(w, out=w)
+            w *= inv_2sr2
+            np.exp(w, out=w)
+            w *= w_s
+            den += w
+            for c in range(C):
+                num[..., c] += w * c_pad[ys:ys + H, xs:xs + W, c]
+    return (num / den[..., None]).astype(np.float64)
 
 
 # -----------------------------------------------------------------------------
@@ -407,6 +456,36 @@ class SharpenParamsWidget(BaseParamsWidget):
                 'amount': self.amount_spinbox.value()}
 
 
+class BilateralParamsWidget(BaseParamsWidget):
+    """A widget for the bilateral filter: spatial and range sigma."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        layout.addWidget(QLabel("Spatial sigma (neighbourhood size, pixels):"))
+        self.sigma_s_spinbox = QDoubleSpinBox()
+        self.sigma_s_spinbox.setMinimum(0.5)
+        self.sigma_s_spinbox.setMaximum(6.0)
+        self.sigma_s_spinbox.setValue(3.0)
+        self.sigma_s_spinbox.setSingleStep(0.5)
+        layout.addWidget(self.sigma_s_spinbox)
+
+        layout.addWidget(QLabel("Range sigma (grey levels; smaller = keeps more edges):"))
+        self.sigma_r_spinbox = QDoubleSpinBox()
+        self.sigma_r_spinbox.setMinimum(1.0)
+        self.sigma_r_spinbox.setMaximum(150.0)
+        self.sigma_r_spinbox.setValue(30.0)
+        self.sigma_r_spinbox.setSingleStep(5.0)
+        layout.addWidget(self.sigma_r_spinbox)
+
+        layout.addStretch()
+
+    def get_params(self) -> dict:
+        return {'sigma_s': self.sigma_s_spinbox.value(),
+                'sigma_r': self.sigma_r_spinbox.value()}
+
+
 class ContrastStretchParamsWidget(BaseParamsWidget):
     """A widget for percentile-based contrast stretching."""
     def __init__(self, parent=None):
@@ -495,6 +574,7 @@ class AnirudhControlsWidget(QWidget):
         operations = {
             "CLAHE (Adaptive Contrast)": ClaheParamsWidget,
             "Histogram Equalization": NoParamsWidget,
+            "Bilateral Filter (Edge-Preserving Smoothing)": BilateralParamsWidget,
             "Sharpening (Unsharp Mask)": SharpenParamsWidget,
             "Contrast Stretching": ContrastStretchParamsWidget,
             "Negative": NoParamsWidget,
@@ -566,7 +646,7 @@ class AnirudhImageModule(IImageModule):
             else:
                 print(f"Warning: Unexpected image dimensions {image_data.shape}")
 
-            metadata = {'name': file_path.split('/')[-1]}
+            metadata = {'name': os.path.basename(file_path)}  # works with / and \\ paths
             return True, image_data, metadata, None  # Session ID generated by store
         except Exception as e:
             print(f"Error loading 2D image {file_path}: {e}")
@@ -587,6 +667,22 @@ class AnirudhImageModule(IImageModule):
             hi = _value_range(dtype)[1] or float(np.max(image_data)) or 1.0
             result = _apply_to_luminance(
                 image_data, lambda ch: histogram_equalization(ch, hi), hi)
+
+        elif operation == "Bilateral Filter (Edge-Preserving Smoothing)":
+            sigma_s = params.get('sigma_s', 3.0)
+            sigma_r = params.get('sigma_r', 30.0)
+            hi = _value_range(dtype)[1] or float(np.max(image_data)) or 1.0
+            # sigma_r is given in 8-bit grey levels; rescale for other bit depths
+            sigma_r = max(sigma_r * hi / 255.0, 1e-6)
+            img = image_data.astype(np.float64)
+            if img.ndim == 2:
+                result = bilateral_filter(img[..., None], img, sigma_s, sigma_r)[..., 0]
+            elif img.ndim == 3 and img.shape[0] == 1:
+                result = bilateral_filter(img[0][..., None], img[0], sigma_s, sigma_r)[..., 0][np.newaxis, ...]
+            else:
+                # Colour: one set of weights from brightness, applied to R, G, B; alpha kept
+                result = img.copy()
+                result[..., :3] = bilateral_filter(img[..., :3], _to_gray(img), sigma_s, sigma_r)
 
         elif operation == "Sharpening (Unsharp Mask)":
             sigma = params.get('sigma', 1.5)
