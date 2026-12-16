@@ -61,7 +61,7 @@ class ThermalEffectParamsWidget(BaseParamsWidget):
         self.gain_spinbox.setSingleStep(0.5)
         layout.addWidget(self.gain_spinbox)
 
-        layout.addWidget(QLabel("Sigmoid Cutoff (Midpoint 0.0 - 1.0):"))
+        layout.addWidget(QLabel("Sigmoid Cutoff:"))
         self.cutoff_spinbox = QDoubleSpinBox()
         self.cutoff_spinbox.setRange(0.05, 0.95)
         self.cutoff_spinbox.setValue(0.45)
