@@ -3,11 +3,9 @@
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QComboBox,
     QDoubleSpinBox,
     QLabel,
     QPushButton,
-    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -22,42 +20,7 @@ class BaseParamsWidget(QWidget):
         raise NotImplementedError
 
 
-class ContrastParamsWidget(BaseParamsWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(QLabel("Low percentile to clip (0–20):"))
-        self.low = QDoubleSpinBox()
-        self.low.setRange(0.0, 20.0)
-        self.low.setValue(1.0)
-        self.low.setSingleStep(0.5)
-        layout.addWidget(self.low)
-        layout.addWidget(QLabel("High percentile to clip (80–100):"))
-        self.high = QDoubleSpinBox()
-        self.high.setRange(80.0, 100.0)
-        self.high.setValue(99.0)
-        self.high.setSingleStep(0.5)
-        layout.addWidget(self.high)
-        layout.addStretch()
-
-    def get_params(self) -> dict:
-        return {"low_percentile": self.low.value(), "high_percentile": self.high.value()}
-
-
-class EqualizationParamsWidget(BaseParamsWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(QLabel("Histogram equalization maps the intensity distribution across its full range."))
-        layout.addStretch()
-
-    def get_params(self) -> dict:
-        return {}
-
-
-class SharpenParamsWidget(BaseParamsWidget):
+class UnsharpMaskParamsWidget(BaseParamsWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
@@ -86,39 +49,18 @@ class DauletControlsWidget(QWidget):
     def __init__(self, module_manager, parent=None):
         super().__init__(parent)
         self.module_manager = module_manager
-        self.param_widgets = {}
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("<h3>Daulet — Image Enhancement</h3>"))
-        layout.addWidget(QLabel("Operation:"))
-        self.selector = QComboBox()
-        layout.addWidget(self.selector)
-        self.stack = QStackedWidget()
-        layout.addWidget(self.stack)
-
-        operations = {
-            "Percentile Contrast Stretch": ContrastParamsWidget,
-            "Histogram Equalization": EqualizationParamsWidget,
-            "Unsharp Mask": SharpenParamsWidget,
-        }
-        for name, widget_type in operations.items():
-            widget = widget_type()
-            self.param_widgets[name] = widget
-            self.stack.addWidget(widget)
-            self.selector.addItem(name)
+        layout.addWidget(QLabel("<h3>Daulet — Unsharp Masking</h3>"))
+        self.params_widget = UnsharpMaskParamsWidget()
+        layout.addWidget(self.params_widget)
 
         self.apply_button = QPushButton("Apply Processing")
         layout.addWidget(self.apply_button)
-        self.selector.currentTextChanged.connect(self._select_params)
         self.apply_button.clicked.connect(self._apply)
 
-    def _select_params(self, name: str):
-        if name in self.param_widgets:
-            self.stack.setCurrentWidget(self.param_widgets[name])
-
     def _apply(self):
-        name = self.selector.currentText()
-        params = self.param_widgets[name].get_params()
-        params["operation"] = name
+        params = self.params_widget.get_params()
+        params["operation"] = "Unsharp Mask"
         self.process_requested.emit(params)
 
 
@@ -182,51 +124,6 @@ class DauletImageModule(IImageModule):
         else:
             output[..., index] = values
 
-    @classmethod
-    def _contrast_stretch(cls, image: np.ndarray, low_pct: float, high_pct: float) -> np.ndarray:
-        output = image.astype(np.float64, copy=True)
-        target_min, target_max = cls._limits(image)
-        for index, channel in cls._spatial_channels(image):
-            values = channel.astype(np.float64)
-            finite = np.isfinite(values)
-            if not finite.any():
-                continue
-            low, high = np.percentile(values[finite], [low_pct, high_pct])
-            if high <= low:
-                continue
-            stretched = (values - low) * ((target_max - target_min) / (high - low)) + target_min
-            cls._put_channel(output, index, np.clip(stretched, target_min, target_max))
-        return cls._restore_dtype(output, image.dtype)
-
-    @classmethod
-    def _equalize(cls, image: np.ndarray) -> np.ndarray:
-        output = image.astype(np.float64, copy=True)
-        target_min, target_max = cls._limits(image)
-        for index, channel in cls._spatial_channels(image):
-            values = channel.astype(np.float64)
-            finite = np.isfinite(values)
-            if not finite.any():
-                continue
-            lo, hi = float(values[finite].min()), float(values[finite].max())
-            if hi <= lo:
-                continue
-            # A 4096-bin CDF keeps the operation practical for both integer and float images.
-            bins = 4096
-            quantized = np.clip(((values[finite] - lo) / (hi - lo) * (bins - 1)).astype(np.int64), 0, bins - 1)
-            counts = np.bincount(quantized, minlength=bins)
-            cdf = counts.cumsum(dtype=np.float64)
-            occupied = np.flatnonzero(counts)
-            cdf_min = cdf[occupied[0]]
-            denom = cdf[-1] - cdf_min
-            if denom <= 0:
-                continue
-            lut = np.clip((cdf - cdf_min) / denom, 0.0, 1.0)
-            mapped = target_min + lut[quantized] * (target_max - target_min)
-            result = values.copy()
-            result[finite] = mapped
-            cls._put_channel(output, index, result)
-        return cls._restore_dtype(output, image.dtype)
-
     @staticmethod
     def _gaussian_blur_2d(channel: np.ndarray, sigma: float) -> np.ndarray:
         radius = max(1, int(np.ceil(3.0 * sigma)))
@@ -264,19 +161,10 @@ class DauletImageModule(IImageModule):
         return values.astype(dtype)
 
     def process_image(self, image_data: np.ndarray, metadata: dict, params: dict) -> np.ndarray:
-        operation = params.get("operation")
-        if operation == "Percentile Contrast Stretch":
-            return self._contrast_stretch(
-                image_data,
-                float(params.get("low_percentile", 1.0)),
-                float(params.get("high_percentile", 99.0)),
-            )
-        if operation == "Histogram Equalization":
-            return self._equalize(image_data)
-        if operation == "Unsharp Mask":
-            return self._unsharp_mask(
-                image_data,
-                max(0.1, float(params.get("sigma", 1.0))),
-                float(params.get("amount", 1.0)),
-            )
-        return image_data.copy()
+        if params.get("operation") != "Unsharp Mask":
+            return image_data.copy()
+        return self._unsharp_mask(
+            image_data,
+            max(0.1, float(params.get("sigma", 1.0))),
+            float(params.get("amount", 1.0)),
+        )
